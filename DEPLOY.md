@@ -10,14 +10,26 @@ Proxmox LXC.
 
 ## Auto-deploy
 
-Push to `main` → GitHub webhook → n8n `Deploy: waypoint` → `POST /api/deploy` (bearer
-`DEPLOY_TOKEN`) → the app touches `/opt/waypoint/.deploy-trigger` → host systemd
-`waypoint-deploy.path`/`.service` → `deploy.sh` (`git reset --hard origin/main` +
-`docker compose up -d --build`). `GET /api/health` reports the deployed commit.
+CT 122 polls GitHub: `waypoint-autodeploy.timer` runs `deploy/autodeploy.sh` on the LXC host
+every 2 minutes. If `origin/main` moved since the last successful deploy
+(`/var/lib/waypoint-deployed`), it fast-forwards and runs `docker compose up -d --build` with
+`GIT_SHA` set. It runs on the host, so the rebuild can't kill it. No webhook, no deploy
+endpoint. `GET /api/health` reports the deployed commit.
+
+Manual deploy, or to skip the 2-minute wait:
+
+```bash
+ssh root@proxmox.epetersons.com 'pct exec 122 -- systemctl start waypoint-autodeploy'
+ssh root@proxmox.epetersons.com 'pct exec 122 -- journalctl -u waypoint-autodeploy -n 50'
+```
+
+Start the unit rather than running the script: systemd waits for a timer run that's already
+going, logs to the journal, and alerts if it fails. `bootstrap-lxc.sh` installs the units on
+fresh LXCs; after that, unit changes in `deploy/` are copied to `/etc/systemd/system/` by hand.
 
 ## Secrets (`/opt/waypoint/.env`, chmod 600, not in git)
 
-`DEPLOY_TOKEN`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (IAM user
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (IAM user
 `waypoint-epetersons-com`, `bedrock:InvokeModel` only), `AWS_REGION`, `STRANDS_PG_MODEL_ID`,
 `GOOGLE_PLACES_API_KEY` (IP-locked to the house WAN — the LXC egresses that IP).
 `STRANDS_PG_DSN` is set by docker-compose.
@@ -41,6 +53,3 @@ rebuilt from a fresh template.
 `pct create` (Ubuntu 22.04, `nesting=1,keyctl=1`) → clone into `/opt/waypoint` →
 `bash bootstrap-lxc.sh` → apply the DNS gotcha above → `cp .env.example .env` and fill →
 `docker compose up -d --build`.
-
-<!-- deployed via GitHub push -> n8n -> /api/deploy (auto) -->
-<!-- auto-deploy test 2026-07-01T22:42:18Z -->
