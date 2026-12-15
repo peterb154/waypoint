@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
@@ -61,18 +61,6 @@ def health():
     """Liveness + which commit is deployed (surfaced by the deploy pipeline)."""
     return {"status": "ok", "commit": os.environ.get("GIT_SHA", "dev")}
 
-
-@app.post("/api/deploy")
-def deploy(authorization: str = Header(default="")):
-    """Bearer-guarded: just touch the host trigger file; the host systemd .path
-    unit does the actual git pull + rebuild (see deploy.sh). No docker.sock here."""
-    token = os.environ.get("DEPLOY_TOKEN")
-    if not token or authorization != f"Bearer {token}":
-        raise HTTPException(status_code=401, detail="unauthorized")
-    trigger = os.environ.get("DEPLOY_TRIGGER", "/opt/waypoint/.deploy-trigger")
-    with open(trigger, "w") as f:
-        f.write(str(int(time.time())))
-    return {"status": "ok"}
 
 _COLS = ("town, state, mode, lat, lon, total, band, scores, notes, best_lodging, food, "
          "reason, tip, evaluated_at")
