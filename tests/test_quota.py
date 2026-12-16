@@ -7,6 +7,7 @@ import json
 import threading
 
 import httpx
+import psycopg
 import pytest
 
 import area
@@ -85,6 +86,7 @@ def test_second_mode_failure_keeps_first_verdict(monkeypatch):
 class _Conn:
     def __init__(self):
         self.sql = []
+        self.params = []
 
     def cursor(self):
         return self
@@ -95,8 +97,18 @@ class _Conn:
     def __exit__(self, *a):
         return False
 
+    fail_on = None   # an SQL fragment whose execute raises, to fake a DB error
+
     def execute(self, sql, params=None):
+        if self.fail_on and self.fail_on in sql:
+            raise psycopg.OperationalError("connection lost")
         self.sql.append(sql)
+        self.params.append(params)
+
+    def calls_update(self):
+        """Params of the job's call-count UPDATE: [search, details, scores, job_id]."""
+        return next(p for q, p in zip(self.sql, self.params, strict=True)
+                    if "places_search = places_search +" in q)
 
 
 def _towns(*names):
@@ -156,3 +168,45 @@ def test_job_logs_places_call_count(monkeypatch, capsys):
     monkeypatch.setattr(server, "_score_modes", score_modes)
     server._run_job(_Conn(), 7, 1, 2, 10)
     assert "job 7 places calls: search 1, details 1 (~$0.06), towns 1/1" in capsys.readouterr().out
+
+
+def test_job_records_call_counts_on_its_row(monkeypatch):
+    stored = []
+    _patch_cache(monkeypatch, _towns("A", "B"), stored)
+
+    def score_modes(t, modes, anchors):
+        places._count("search")
+        places._count("details")
+        return [("moto", {"total": 5}), ("couple", {"total": 6})], None
+
+    monkeypatch.setattr(server, "_score_modes", score_modes)
+    conn = _Conn()
+    server._run_job(conn, 9, 1, 2, 10)
+    assert conn.calls_update() == [2, 2, 4, 9]
+
+
+def test_quota_stop_still_records_call_counts(monkeypatch):
+    stored = []
+    _patch_cache(monkeypatch, _towns("A"), stored)
+
+    def score_modes(t, modes, anchors):
+        places._count("search")
+        return [("moto", {"total": 5})], places.QuotaExhausted("quota")
+
+    monkeypatch.setattr(server, "_score_modes", score_modes)
+    conn = _Conn()
+    with pytest.raises(places.QuotaExhausted):
+        server._run_job(conn, 3, 1, 2, 10)
+    assert conn.calls_update() == [1, 0, 1, 3]
+
+
+def test_failed_count_write_does_not_hide_quota(monkeypatch, capsys):
+    # The job must still be parked on quota, not marked as an error.
+    _patch_cache(monkeypatch, _towns("A"), [])
+    monkeypatch.setattr(server, "_score_modes", lambda t, modes, anchors: (
+        [], places.QuotaExhausted("quota")))
+    conn = _Conn()
+    conn.fail_on = "places_search = places_search +"
+    with pytest.raises(places.QuotaExhausted):
+        server._run_job(conn, 4, 1, 2, 10)
+    assert "job 4: couldn't record call counts" in capsys.readouterr().out
