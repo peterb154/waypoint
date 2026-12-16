@@ -34,6 +34,17 @@ fresh LXCs; after that, unit changes in `deploy/` are copied to `/etc/systemd/sy
 `GOOGLE_PLACES_API_KEY` (IP-locked to the house WAN — the LXC egresses that IP).
 `STRANDS_PG_DSN` is set by docker-compose.
 
+## Spend limits
+
+- **In the app:** a sweep is refused at enqueue (400) if its estimate is over `MAX_JOB_USD`
+  (default $25), or if it would push the pending + running queue over `MAX_QUEUE_USD`
+  (default $50). The radius must be 10–60 mi. Set either variable in `.env` to change it.
+- **GCP backstop** (console → Places API (New) → Quotas, project `motel-db`): per-day caps
+  on SearchNearbyRequest and GetPlaceRequest. Past them, Places returns 429 and the worker
+  parks the job until the next day. Set to 100 / 280 (about $10/day) after the $639 day in
+  #7, then raised to **250 / 400 (about $19/day) on 2026-10-07**. Those are the last known
+  values; this can't be checked from the CLI, so confirm in the console after any change.
+
 ## Data
 
 Migrations (`migrations/*.sql`) and the 32k-town Census reference load run automatically on
