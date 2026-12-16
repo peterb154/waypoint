@@ -44,6 +44,17 @@ fresh LXCs; after that, unit changes in `deploy/` are copied to `/etc/systemd/sy
   parks the job until the next day. Set to 100 / 280 (about $10/day) after the $639 day in
   #7, then raised to **250 / 400 (about $19/day) on 2026-10-07**. Those are the last known
   values; this can't be checked from the CLI, so confirm in the console after any change.
+- **Re-tuning the estimate:** the caps use `EST_USD_PER_SCORE` (default $0.125, measured
+  2026-10-07). Each job records its real Places calls, so after a few sweeps check the
+  actual figure (list prices, before the free tier) and set the default or `.env` to match:
+
+  ```sh
+  docker compose exec -T db psql -U strands -d strands -c "
+    SELECT sum(scores) AS scores,
+           round(sum(places_search * 0.035 + places_details * 0.025)
+                 / nullif(sum(scores), 0), 3) AS usd_per_score
+    FROM sweep_jobs WHERE created_at > now() - interval '30 days'"
+  ```
 
 ## Data
 

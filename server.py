@@ -38,10 +38,11 @@ CAMPING_API_URL = os.environ.get("CAMPING_API_URL", "https://camping.epetersons.
 # so a small pool is a big speedup; kept modest to respect upstream rate limits.
 SWEEP_CONCURRENCY = int(os.environ.get("SWEEP_CONCURRENCY", "5"))
 
-# Rough Google Places cost of one (town, mode) score, for the sweep preview. ~2
-# Nearby searches (USD_PER_SEARCH) + ~1-2 uncached Place Details once food
-# and attractions are shared across modes and details are cached (issue #8).
-EST_USD_PER_SCORE = float(os.environ.get("EST_USD_PER_SCORE", "0.10"))
+# Rough Google Places cost of one (town, mode) score, for the sweep preview and
+# the spend caps. 2 Nearby searches (USD_PER_SEARCH) + ~0-2 uncached Place
+# Details. Measured 2026-10-07 on new ground: 161 searches + 172 details over
+# ~80 scores ≈ $0.125 (issue #21). Re-tune from sweep_jobs' call counts (DEPLOY.md).
+EST_USD_PER_SCORE = float(os.environ.get("EST_USD_PER_SCORE", "0.125"))
 # List prices for the per-job cost log: Nearby Search Enterprise, Place Details
 # Enterprise+Atmosphere (per call, before any monthly free tier). The logged
 # figure can slightly undercount: a timed-out request that Google did process is
@@ -345,6 +346,7 @@ def _run_job(conn, job_id, lat, lon, radius):
     # APIs plus the Place Details cache (its own short-lived connection per call);
     # they never use `conn` — verdict/job writes stay here on the main thread.
     done = 0
+    scores = 0
     quota = None
     calls_before = places.CALLS.copy()
     try:
@@ -359,6 +361,7 @@ def _run_job(conn, job_id, lat, lon, radius):
                 for mode, r in results:
                     cache.store_verdict(conn, t["name"], t["state"], t["geoid"], mode,
                                         t["lat"], t["lon"], r)
+                    scores += 1
                 if isinstance(err, places.QuotaExhausted):
                     if quota is None:  # no point starting more towns today
                         quota = err
@@ -377,6 +380,11 @@ def _run_job(conn, job_id, lat, lon, radius):
         usd = calls["search"] * USD_PER_SEARCH + calls["details"] * USD_PER_DETAILS
         print(f"[worker] job {job_id} places calls: search {calls['search']}, "
               f"details {calls['details']} (~${usd:.2f}), towns {done}/{len(towns)}")
+        # Added, not set: a job parked on quota re-runs and its earlier calls were billed too.
+        with conn.cursor() as cur:
+            cur.execute("UPDATE sweep_jobs SET places_search = places_search + %s, "
+                        "places_details = places_details + %s, scores = scores + %s "
+                        "WHERE id = %s", [calls["search"], calls["details"], scores, job_id])
     if quota:
         raise quota  # the worker loop parks the job until the quota resets
     with conn.cursor() as cur:
