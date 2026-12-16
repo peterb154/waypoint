@@ -11,12 +11,12 @@ import server
 
 
 class _Conn:
-    """Fake connection: SELECT returns the given pending jobs, INSERTs are recorded."""
+    """Fake connection: the queue SELECT returns the given jobs, INSERTs are recorded."""
 
     def __init__(self, pending=()):
         self.pending = list(pending)
         self.inserts = []
-        self._last = None
+        self.closed = False
 
     def cursor(self):
         return self
@@ -25,10 +25,12 @@ class _Conn:
         return self
 
     def __exit__(self, *a):
+        self.closed = True
         return False
 
     def execute(self, sql, params=None):
-        self._last = sql
+        if sql.startswith("SELECT"):  # the queue cap must count exactly these statuses
+            assert "WHERE status IN ('pending', 'running')" in sql
         if sql.startswith("INSERT"):
             self.inserts.append(params)
 
@@ -93,6 +95,7 @@ def test_job_over_cap_is_400_and_not_inserted(setup):
     assert r.status_code == 400
     assert r.json()["detail"]["est_usd"] == 40.0
     assert setup["conn"].inserts == []
+    assert setup["conn"].closed
 
 
 def test_queue_over_cap_is_400(setup):
@@ -115,6 +118,12 @@ def test_preview_and_enqueue_agree(setup):
     est = client.get("/api/preview", params={"lat": 39, "lon": -98, "radius": 30}).json()
     r = _post()
     assert est["est_usd"] == r.json()["detail"]["est_usd"] == 26.0
+
+
+@pytest.mark.parametrize("radius", [5, 2000])
+def test_preview_radius_out_of_bounds_is_422(setup, radius):
+    r = client.get("/api/preview", params={"lat": 39, "lon": -98, "radius": radius})
+    assert r.status_code == 422
 
 
 @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])

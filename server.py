@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
@@ -57,6 +57,8 @@ QUOTA_PAUSE_S = int(os.environ.get("QUOTA_PAUSE_S", "3600"))
 # forever, so these, not the UI slider, are what bound a sweep's bill.
 MAX_JOB_USD = float(os.environ.get("MAX_JOB_USD", "25"))
 MAX_QUEUE_USD = float(os.environ.get("MAX_QUEUE_USD", "50"))
+# Sweep radius bounds: the same as the UI slider (web/index.html), enforced here.
+MIN_RADIUS_MI, MAX_RADIUS_MI = 10, 60
 
 # No /docs, /redoc or /openapi.json: nothing here needs a public API browser.
 app = FastAPI(title="waypoint", docs_url=None, redoc_url=None, openapi_url=None)
@@ -203,20 +205,19 @@ def _estimate(conn, lat, lon, radius):
 
 
 @app.get("/api/preview")
-def preview(lat: float, lon: float, radius: float):
+def preview(lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180),
+            radius: float = Query(ge=MIN_RADIUS_MI, le=MAX_RADIUS_MI)):
     """How many towns fall in the circle and what scoring them would cost, so a
     sweep's cost is known before enqueuing it."""
-    conn = cache.connect()
-    towns, to_score, est_usd = _estimate(conn, lat, lon, radius)
-    conn.close()
+    with cache.connect() as conn:
+        towns, to_score, est_usd = _estimate(conn, lat, lon, radius)
     return {"towns": towns, "to_score": to_score, "est_usd": est_usd}
 
 
 class SweepReq(BaseModel):
-    # Same bounds as the UI slider (web/index.html); the server is what enforces them.
     lat: float = Field(ge=-90, le=90)
     lon: float = Field(ge=-180, le=180)
-    radius: float = Field(ge=10, le=60)
+    radius: float = Field(ge=MIN_RADIUS_MI, le=MAX_RADIUS_MI)
 
 
 def _queued_usd(conn):
@@ -236,29 +237,28 @@ _JOB_COLS = ("id, lat, lon, radius_mi, mode, status, towns_total, towns_done, er
 @app.post("/api/sweep_jobs")
 def enqueue(req: SweepReq):
     """Queue an area to sweep. A background worker drains pending jobs FIFO.
-    400 (nothing queued) if the job, or the queue with it, would cost too much."""
-    conn = cache.connect()
-    _, _, est_usd = _estimate(conn, req.lat, req.lon, req.radius)
-    if est_usd > MAX_JOB_USD:
-        conn.close()
-        raise HTTPException(status_code=400, detail={
-            "error": f"sweep ≈ ${est_usd:.2f} is over the ${MAX_JOB_USD:.2f} per-job cap",
-            "est_usd": est_usd, "max_job_usd": MAX_JOB_USD})
-    queued_usd = _queued_usd(conn)
-    if queued_usd + est_usd > MAX_QUEUE_USD:
-        conn.close()
-        raise HTTPException(status_code=400, detail={
-            "error": f"queue would be ≈ ${queued_usd + est_usd:.2f}, over the "
-                     f"${MAX_QUEUE_USD:.2f} cap; wait for queued sweeps to finish",
-            "est_usd": est_usd, "queued_usd": queued_usd, "max_queue_usd": MAX_QUEUE_USD})
-    with conn.cursor() as cur:
-        cur.execute(
-            "INSERT INTO sweep_jobs (lat, lon, radius_mi) VALUES (%s, %s, %s) RETURNING id",
-            [req.lat, req.lon, req.radius],
-        )
-        job_id = cur.fetchone()[0]
-    conn.commit()
-    conn.close()
+    400 (nothing queued) if the job, or the queue with it, would cost too much.
+    The check and the insert aren't atomic: fine for a single-user map, but two
+    simultaneous enqueues can both pass the queue cap."""
+    # psycopg's `with` commits on a clean exit, rolls back on a raise, and closes.
+    with cache.connect() as conn:
+        _, _, est_usd = _estimate(conn, req.lat, req.lon, req.radius)
+        if est_usd > MAX_JOB_USD:
+            raise HTTPException(status_code=400, detail={
+                "error": f"sweep ≈ ${est_usd:.2f} is over the ${MAX_JOB_USD:.2f} per-job cap",
+                "est_usd": est_usd, "max_job_usd": MAX_JOB_USD})
+        queued_usd = _queued_usd(conn)
+        if queued_usd + est_usd > MAX_QUEUE_USD:
+            raise HTTPException(status_code=400, detail={
+                "error": f"queue would be ≈ ${queued_usd + est_usd:.2f}, over the "
+                         f"${MAX_QUEUE_USD:.2f} cap; wait for queued sweeps to finish",
+                "est_usd": est_usd, "queued_usd": queued_usd, "max_queue_usd": MAX_QUEUE_USD})
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO sweep_jobs (lat, lon, radius_mi) VALUES (%s, %s, %s) RETURNING id",
+                [req.lat, req.lon, req.radius],
+            )
+            job_id = cur.fetchone()[0]
     return {"id": job_id, "status": "pending"}
 
 
