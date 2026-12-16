@@ -14,10 +14,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import area
 import cache
@@ -53,7 +53,15 @@ USD_PER_DETAILS = 0.025
 # trying the queue again (the cap resets at midnight Pacific).
 QUOTA_PAUSE_S = int(os.environ.get("QUOTA_PAUSE_S", "3600"))
 
-app = FastAPI(title="waypoint")
+# Spend limits checked at enqueue (issue #19). The worker drains the queue
+# forever, so these, not the UI slider, are what bound a sweep's bill.
+MAX_JOB_USD = float(os.environ.get("MAX_JOB_USD", "25"))
+MAX_QUEUE_USD = float(os.environ.get("MAX_QUEUE_USD", "50"))
+# Sweep radius bounds: the same as the UI slider (web/index.html), enforced here.
+MIN_RADIUS_MI, MAX_RADIUS_MI = 10, 60
+
+# No /docs, /redoc or /openapi.json: nothing here needs a public API browser.
+app = FastAPI(title="waypoint", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.get("/api/health")
@@ -107,12 +115,12 @@ def camp_detail(camp_id: int):
 
 
 @app.post("/api/camps/{camp_id}/enrich")
-def camp_enrich(camp_id: int, refresh: bool = False):
+def camp_enrich(camp_id: int):
     """Proxy the 'Ask Camper' LLM enrichment. Long timeout — a cache miss runs
-    the agent (seconds). Returns an error marker (not 500) so the UI can say so."""
+    the agent (seconds). Returns an error marker (not 500) so the UI can say so.
+    No refresh pass-through: camping-db's cache absorbs repeat clicks (#19)."""
     try:
-        resp = httpx.post(f"{CAMPING_API_URL}/api/camps/{camp_id}/enrich",
-                          params={"refresh": refresh}, timeout=90.0)
+        resp = httpx.post(f"{CAMPING_API_URL}/api/camps/{camp_id}/enrich", timeout=90.0)
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
@@ -183,27 +191,43 @@ def clear_track():
     return {"deleted": deleted}
 
 
-@app.get("/api/preview")
-def preview(lat: float, lon: float, radius: float):
-    """How many towns fall in the circle, and how many (town, mode) scoring calls
-    still need doing — so a sweep's cost is known before enqueuing it. Both trip
-    modes are scored, so `to_score` counts across moto + couple. `est_usd` is a
-    rough Places bill for those scores (see EST_USD_PER_SCORE)."""
-    conn = cache.connect()
+def _estimate(conn, lat, lon, radius):
+    """(towns, to_score, est_usd) for a sweep circle. Both trip modes are scored,
+    so `to_score` counts uncached (town, mode) pairs. `est_usd` is a rough Places
+    bill (see EST_USD_PER_SCORE). Preview and enqueue both use this, so the number
+    the UI shows is the number the caps enforce."""
     towns = cache.towns_within(conn, lat, lon, radius)
     to_score = sum(
         1 for t in towns for m in SWEEP_MODES
         if not cache.get_cached(conn, t["name"], t["state"], m)
     )
-    conn.close()
-    return {"towns": len(towns), "to_score": to_score,
-            "est_usd": round(to_score * EST_USD_PER_SCORE, 2)}
+    return len(towns), to_score, round(to_score * EST_USD_PER_SCORE, 2)
+
+
+@app.get("/api/preview")
+def preview(lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180),
+            radius: float = Query(ge=MIN_RADIUS_MI, le=MAX_RADIUS_MI)):
+    """How many towns fall in the circle and what scoring them would cost, so a
+    sweep's cost is known before enqueuing it."""
+    with cache.connect() as conn:
+        towns, to_score, est_usd = _estimate(conn, lat, lon, radius)
+    return {"towns": towns, "to_score": to_score, "est_usd": est_usd}
 
 
 class SweepReq(BaseModel):
-    lat: float
-    lon: float
-    radius: float
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    radius: float = Field(ge=MIN_RADIUS_MI, le=MAX_RADIUS_MI)
+
+
+def _queued_usd(conn):
+    """Estimated cost still ahead for pending + running jobs. Overlapping jobs
+    count shared towns twice, which errs toward rejecting."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT lat, lon, radius_mi FROM sweep_jobs "
+                    "WHERE status IN ('pending', 'running')")
+        jobs = cur.fetchall()
+    return round(sum(_estimate(conn, *j)[2] for j in jobs), 2)
 
 
 _JOB_COLS = ("id, lat, lon, radius_mi, mode, status, towns_total, towns_done, error, "
@@ -212,16 +236,29 @@ _JOB_COLS = ("id, lat, lon, radius_mi, mode, status, towns_total, towns_done, er
 
 @app.post("/api/sweep_jobs")
 def enqueue(req: SweepReq):
-    """Queue an area to sweep. A background worker drains pending jobs FIFO."""
-    conn = cache.connect()
-    with conn.cursor() as cur:
-        cur.execute(
-            "INSERT INTO sweep_jobs (lat, lon, radius_mi) VALUES (%s, %s, %s) RETURNING id",
-            [req.lat, req.lon, req.radius],
-        )
-        job_id = cur.fetchone()[0]
-    conn.commit()
-    conn.close()
+    """Queue an area to sweep. A background worker drains pending jobs FIFO.
+    400 (nothing queued) if the job, or the queue with it, would cost too much.
+    The check and the insert aren't atomic: fine for a single-user map, but two
+    simultaneous enqueues can both pass the queue cap."""
+    # psycopg's `with` commits on a clean exit, rolls back on a raise, and closes.
+    with cache.connect() as conn:
+        _, _, est_usd = _estimate(conn, req.lat, req.lon, req.radius)
+        if est_usd > MAX_JOB_USD:
+            raise HTTPException(status_code=400, detail={
+                "error": f"sweep ≈ ${est_usd:.2f} is over the ${MAX_JOB_USD:.2f} per-job cap",
+                "est_usd": est_usd, "max_job_usd": MAX_JOB_USD})
+        queued_usd = _queued_usd(conn)
+        if queued_usd + est_usd > MAX_QUEUE_USD:
+            raise HTTPException(status_code=400, detail={
+                "error": f"queue would be ≈ ${queued_usd + est_usd:.2f}, over the "
+                         f"${MAX_QUEUE_USD:.2f} cap; wait for queued sweeps to finish",
+                "est_usd": est_usd, "queued_usd": queued_usd, "max_queue_usd": MAX_QUEUE_USD})
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO sweep_jobs (lat, lon, radius_mi) VALUES (%s, %s, %s) RETURNING id",
+                [req.lat, req.lon, req.radius],
+            )
+            job_id = cur.fetchone()[0]
     return {"id": job_id, "status": "pending"}
 
 

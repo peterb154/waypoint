@@ -383,7 +383,13 @@ $("sw-close").onclick = closeSweep;
 $("sw-go").onclick = () => {
   fetch(`${API}/api/sweep_jobs`, { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ lat: sweepCenter.lat, lon: sweepCenter.lng, radius: +$("sw-radius").value }) })
-    .then(() => { closeSweep(); refreshJobs(); startPolling(); });
+    .then(async r => {
+      if (r.ok) { closeSweep(); refreshJobs(); startPolling(); return; }
+      // Over a spend cap (400) or out of bounds (422): say why, keep the box open.
+      const d = await r.json().catch(() => ({}));
+      $("sw-preview").textContent = d.detail?.error || `couldn't queue (HTTP ${r.status})`;
+    })
+    .catch(() => $("sw-preview").textContent = "couldn't queue (network error)");
 };
 
 // ---- sweep queue + coverage layer ----
