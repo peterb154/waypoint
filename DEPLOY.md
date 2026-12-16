@@ -56,6 +56,10 @@ fresh LXCs; after that, unit changes in `deploy/` are copied to `/etc/systemd/sy
     FROM sweep_jobs WHERE created_at > now() - interval '30 days'"
   ```
 
+  The prices are `USD_PER_SEARCH` / `USD_PER_DETAILS` in `server.py`. A job cut off by a
+  container restart (a deploy) never records the calls it made before the restart, so the
+  figure runs low if you merge to main while a sweep is running. Don't.
+
 ## Data
 
 Migrations (`migrations/*.sql`) and the 32k-town Census reference load run automatically on
