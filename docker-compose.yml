@@ -7,7 +7,9 @@ services:
       POSTGRES_PASSWORD: strands
       POSTGRES_DB: strands
     ports:
-      - "5433:5432"          # host 5433 -> avoid clashing with a local pg
+      # Host 5433, so it doesn't clash with a local pg. Loopback only: the password is
+      # the default, and on the LXC nothing off the box needs Postgres.
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
