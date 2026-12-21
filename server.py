@@ -16,12 +16,14 @@ import httpx
 import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 import area
 import cache
+import health as health_checks
 import places
 import tracks
 
@@ -68,9 +70,16 @@ app = FastAPI(title="waypoint", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.get("/api/health")
-def health():
-    """Liveness + which commit is deployed (surfaced by the deploy pipeline)."""
-    return {"status": "ok", "commit": os.environ.get("GIT_SHA", "dev")}
+def health(deep: bool = False):
+    """Liveness + which commit is deployed (surfaced by the deploy pipeline).
+    ?deep=1 also checks secrets and the DB schema (health.py), 503 if any is down."""
+    commit = os.environ.get("GIT_SHA", "dev")
+    if not deep:
+        return {"status": "ok", "commit": commit}
+    checks = health_checks.deep_checks(cache.DSN)
+    ok = all(v == "ok" for v in checks.values())
+    body = {"status": "ok" if ok else "down", "commit": commit, "checks": checks}
+    return JSONResponse(body, status_code=200 if ok else 503)
 
 
 _COLS = ("town, state, mode, lat, lon, total, band, scores, notes, best_lodging, food, "
